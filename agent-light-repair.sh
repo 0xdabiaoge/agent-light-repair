@@ -34,38 +34,74 @@ log() {
 }
 
 fail() {
-  printf '[incushlii-agent-light-repair] error: %s\n' "$*" >&2
+  printf '[incushlii-agent-light-repair] 错误：%s\n' "$*" >&2
   exit 1
 }
 
 usage() {
   cat <<'EOF_USAGE'
-Usage:
-  agent-light-repair.sh [options]
+用法：
+  agent-light-repair.sh [选项]
 
-Options:
-  --incus-restart MODE       skip, off, daily, 1d, 3d, or 7d.
-  --beijing-time HH:MM       Beijing time used for Incus restart scheduling.
-  --yes                      Do not prompt. Missing Incus restart mode means skip.
-  -h, --help                 Show this help.
+脚本说明：
+  这个脚本用于轻量修复旧节点的 Host Agent，不会重跑完整安装流程。
+  默认会刷新 Agent 的 root 辅助脚本、systemd 保护配置和升级监听服务。
+  如果 Incus 自动重启选择“不修改”，脚本只更新 Agent 相关配置。
 
-Examples:
+会做的事情：
+  1. 刷新 /usr/local/lib/incushlii-agent/apply-upgrade.sh。
+  2. 给 incushlii-agent.service 附加 systemd drop-in 配置。
+  3. 给 Agent 附加 CPU/内存/日志保护：CPUQuota=30%、MemoryMax=384M、日志限速。
+  4. 刷新 incushlii-agent-upgrade 的 service、path、timer，方便后续面板下发升级或保护修复任务。
+  5. 执行 systemctl daemon-reload，并重启 incushlii-agent。
+
+不会做的事情：
+  1. 不重新安装或重新注册 Agent。
+  2. 不修改 agent_id、agent_secret、panel_url 等面板连接配置。
+  3. 不删除实例、容器、镜像、存储池、网络或用户数据。
+  4. 不修改 Incus 配置；只有你主动选择 Incus 自动重启时，才会写入对应 cron。
+
+Incus 自动重启说明：
+  这是可选项，用于定期重启 Incus/LXD 服务，缓解部分节点长期运行后 Incus 异常高占用的问题。
+  重启时间统一按北京时间填写；脚本会读取宿主机时区，并在 cron 中按当前北京时间判断是否执行。
+  选择“不修改”时，不会新增、修改或删除 Incus 自动重启配置。
+  选择“关闭”时，会删除本脚本创建的 Incus 自动重启 cron。
+
+选项：
+  --incus-restart 周期       Incus 自动重启周期：不修改、关闭、每天、3天、7天。
+  --beijing-time HH:MM       Incus 自动重启时间，按北京时间填写，例如 04:00。
+  --yes                      非交互执行；未指定 Incus 重启周期时默认不修改。
+  -h, --help                 显示帮助。
+
+示例：
   bash agent-light-repair.sh
-  bash agent-light-repair.sh --incus-restart 3d --beijing-time 04:00 --yes
-  bash agent-light-repair.sh --incus-restart off --yes
+  bash agent-light-repair.sh --incus-restart 3天 --beijing-time 04:00 --yes
+  bash agent-light-repair.sh --incus-restart 关闭 --yes
 EOF_USAGE
+}
+
+print_repair_notice() {
+  cat <<'EOF_NOTICE'
+脚本执行说明：
+  本脚本会轻量修复 Host Agent 的辅助脚本、systemd 保护配置和升级监听服务。
+  会给 Agent 附加 CPU/内存/日志保护：CPUQuota=30%、MemoryMax=384M、日志限速。
+  不会重装或重新注册 Agent，不会修改 agent_id、agent_secret、panel_url。
+  不会删除实例、容器、镜像、存储池、网络或用户数据。
+  Incus 自动重启是可选项；选择“不修改”时，只更新 Agent 相关配置，不修改 Incus 自动重启。
+
+EOF_NOTICE
 }
 
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --incus-restart)
-        [ "$#" -ge 2 ] || fail "--incus-restart requires a value"
+        [ "$#" -ge 2 ] || fail "--incus-restart 需要填写参数值"
         INCUS_RESTART_MODE="$2"
         shift 2
         ;;
       --beijing-time)
-        [ "$#" -ge 2 ] || fail "--beijing-time requires a value"
+        [ "$#" -ge 2 ] || fail "--beijing-time 需要填写北京时间，例如 04:00"
         INCUS_RESTART_BEIJING_TIME="$2"
         shift 2
         ;;
@@ -78,15 +114,15 @@ parse_args() {
         exit 0
         ;;
       *)
-        fail "unknown option: $1"
+        fail "未知选项：$1"
         ;;
     esac
   done
 }
 
 require_root() {
-  [ "$(id -u)" -eq 0 ] || fail "please run as root"
-  command -v systemctl >/dev/null 2>&1 || fail "systemctl is required"
+  [ "$(id -u)" -eq 0 ] || fail "请使用 root 用户执行"
+  command -v systemctl >/dev/null 2>&1 || fail "当前系统缺少 systemctl"
 }
 
 write_file() {
@@ -136,7 +172,7 @@ log() {
 }
 
 fail() {
-  echo "[incushlii-agent-upgrade] error: $*" >&2
+  echo "[incushlii-agent-upgrade] 错误：$*" >&2
   exit 1
 }
 
@@ -185,7 +221,7 @@ sha256_file() {
     shasum -a 256 "${path}" | awk '{print $1}'
     return 0
   fi
-  fail "sha256sum or shasum is required"
+  fail "缺少 sha256sum 或 shasum"
 }
 
 validate_request() {
@@ -197,19 +233,19 @@ validate_request() {
   local panel_origin
   local url_origin
 
-  [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "invalid version"
-  [[ "${sha256}" =~ ^[0-9a-fA-F]{64}$ ]] || fail "invalid sha256"
-  [[ "${gzip}" == "true" || "${gzip}" == "false" ]] || fail "invalid gzip flag"
+  [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "版本格式无效"
+  [[ "${sha256}" =~ ^[0-9a-fA-F]{64}$ ]] || fail "sha256 格式无效"
+  [[ "${gzip}" == "true" || "${gzip}" == "false" ]] || fail "gzip 标记无效"
 
   panel_url="$(read_key_value "${CONFIG_FILE}" "panel_url")"
   panel_origin="$(printf '%s' "${panel_url}" | sed -nE 's#^(https?://[^/]+).*#\1#p')"
   url_origin="$(printf '%s' "${url}" | sed -nE 's#^(https?://[^/]+).*#\1#p')"
-  [ -n "${panel_origin}" ] || fail "panel_url is missing"
-  [ "${url_origin}" = "${panel_origin}" ] || fail "upgrade url origin mismatch"
+  [ -n "${panel_origin}" ] || fail "Agent 配置缺少 panel_url"
+  [ "${url_origin}" = "${panel_origin}" ] || fail "升级地址来源与面板地址不一致"
 
   case "${url}" in
     "${panel_origin}/api/agent/binary/incushlii-agent-linux-"*) ;;
-    *) fail "upgrade url path is not allowed" ;;
+    *) fail "升级地址路径不允许" ;;
   esac
 }
 
@@ -257,12 +293,12 @@ apply_unit_guard() {
   request_id="$(read_key_value "${REQUEST_PATH}" "request_id")"
   content_hash="$(read_key_value "${REQUEST_PATH}" "content_hash")"
   if [ -z "${request_id}" ]; then
-    write_result failed "${action}" "missing-request-id" false false "request_id is required"
+    write_result failed "${action}" "missing-request-id" false false "缺少 request_id"
     rm -f "${REQUEST_PATH}"
     return 1
   fi
   if [ "${content_hash}" != "${DROP_IN_CONTENT_HASH}" ]; then
-    write_result failed "${action}" "${request_id}" false false "invalid unit guard content hash"
+    write_result failed "${action}" "${request_id}" false false "systemd 保护配置标识不匹配"
     rm -f "${REQUEST_PATH}"
     return 1
   fi
@@ -287,7 +323,7 @@ EOF_UNIT_GUARD
   rm -f "${desired_tmp}"
 
   if ! systemctl daemon-reload; then
-    write_result failed "${action}" "${request_id}" "${changed}" false "systemctl daemon-reload failed"
+    write_result failed "${action}" "${request_id}" "${changed}" false "systemctl daemon-reload 执行失败"
     rm -f "${REQUEST_PATH}"
     return 1
   fi
@@ -317,7 +353,7 @@ apply_upgrade() {
         return 0
         ;;
       *)
-        fail "unsupported helper action: ${action}"
+        fail "不支持的辅助脚本动作：${action}"
         ;;
     esac
   fi
@@ -328,19 +364,19 @@ apply_upgrade() {
   gzip="$(read_key_value "${REQUEST_PATH}" "gzip")"
   validate_request "${version}" "${url}" "${sha256}" "${gzip}"
 
-  command -v curl >/dev/null 2>&1 || fail "curl is required"
+  command -v curl >/dev/null 2>&1 || fail "缺少 curl"
   install -d -m 0750 -o "${AGENT_USER}" -g "${AGENT_GROUP}" "${UPGRADE_DIR}"
   TEMP_DIR="$(mktemp -d "${UPGRADE_DIR}/apply.XXXXXX")"
   package_path="${TEMP_DIR}/package"
   binary_path="${TEMP_DIR}/incushlii-agent"
 
-  log "download ${version}"
+  log "下载 ${version}"
   curl -fsSL "${url}" -o "${package_path}"
   actual_sha256="$(sha256_file "${package_path}")"
-  [ "${actual_sha256}" = "${sha256}" ] || fail "sha256 mismatch"
+  [ "${actual_sha256}" = "${sha256}" ] || fail "sha256 校验不一致"
 
   if [ "${gzip}" = "true" ]; then
-    command -v gzip >/dev/null 2>&1 || fail "gzip is required"
+    command -v gzip >/dev/null 2>&1 || fail "缺少 gzip"
     gzip -dc "${package_path}" > "${binary_path}"
   else
     mv "${package_path}" "${binary_path}"
@@ -352,7 +388,7 @@ apply_upgrade() {
   fi
   install -m 0755 "${binary_path}" "${BIN_PATH}.new"
   mv -f "${BIN_PATH}.new" "${BIN_PATH}"
-  log "installed ${version}"
+  log "已安装 ${version}"
 
   systemctl restart "${SERVICE_NAME}"
   rm -f "${REQUEST_PATH}"
@@ -360,7 +396,7 @@ apply_upgrade() {
 
 install -d -m 0750 -o "${AGENT_USER}" -g "${AGENT_GROUP}" "${UPGRADE_DIR}"
 if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
-  log "another upgrade helper is running"
+  log "已有升级辅助脚本正在执行"
   exit 0
 fi
 trap cleanup EXIT
@@ -393,7 +429,7 @@ EOF_AGENT_GUARD
 write_upgrade_units() {
   write_file "${UPGRADE_SERVICE_FILE}" 0644 root:root <<EOF_UPGRADE_SERVICE
 [Unit]
-Description=Apply Host Agent upgrade
+Description=执行主机 Agent 升级
 After=network-online.target
 Wants=network-online.target
 
@@ -413,7 +449,7 @@ EOF_UPGRADE_SERVICE
 
   write_file "${UPGRADE_PATH_FILE}" 0644 root:root <<EOF_UPGRADE_PATH
 [Unit]
-Description=Watch Host Agent upgrade requests
+Description=监听主机 Agent 升级请求
 
 [Path]
 PathChanged=${UPGRADE_REQUEST_PATH}
@@ -425,7 +461,7 @@ EOF_UPGRADE_PATH
 
   write_file "${UPGRADE_TIMER_FILE}" 0644 root:root <<EOF_UPGRADE_TIMER
 [Unit]
-Description=Poll Host Agent upgrade requests
+Description=轮询主机 Agent 升级请求
 
 [Timer]
 OnBootSec=2min
@@ -447,30 +483,30 @@ normalize_restart_mode() {
   local raw
   raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   case "${raw}" in
-    ""|skip)
+    ""|skip|不修改|跳过|跳過|保持|默认|默認)
       printf 'skip\n'
       ;;
-    off|none|no|disable|disabled|0)
+    off|none|no|disable|disabled|0|关闭|關閉|停用|禁用)
       printf 'off\n'
       ;;
-    daily|day|1|1d)
+    daily|day|1|1d|每天|每日|一天|1天)
       printf '1\n'
       ;;
-    3|3d)
+    3|3d|3天|三天|三日|每三天)
       printf '3\n'
       ;;
-    7|7d|weekly)
+    7|7d|weekly|7天|七天|七日|每七天|每周|每週)
       printf '7\n'
       ;;
     *)
-      fail "invalid Incus restart mode: ${raw}; use skip, off, daily, 3d, or 7d"
+      fail "Incus 自动重启周期无效：${raw}；可选 不修改、关闭、每天、3天、7天"
       ;;
   esac
 }
 
 validate_hhmm() {
   local value="$1"
-  [[ "${value}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || fail "invalid Beijing time: ${value}; expected HH:MM"
+  [[ "${value}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || fail "北京时间格式无效：${value}；请使用 HH:MM，例如 04:00"
 }
 
 detect_local_timezone() {
@@ -547,12 +583,12 @@ log() {
 }
 
 if ! [[ "${INTERVAL_DAYS}" =~ ^[0-9]+$ ]] || [ "${INTERVAL_DAYS}" -lt 1 ]; then
-  log "invalid interval: ${INTERVAL_DAYS}"
+  log "重启周期无效：${INTERVAL_DAYS}"
   exit 1
 fi
 if [ -n "${TARGET_BEIJING_TIME}" ]; then
   if ! [[ "${TARGET_BEIJING_TIME}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-    log "invalid Beijing time: ${TARGET_BEIJING_TIME}"
+    log "北京时间格式无效：${TARGET_BEIJING_TIME}"
     exit 1
   fi
   current_beijing_time="$(TZ=Asia/Shanghai date +%H:%M)"
@@ -579,7 +615,7 @@ fi
 interval_seconds=$((INTERVAL_DAYS * 86400))
 elapsed=$((now - last_run))
 if [ "${elapsed}" -ge 0 ] && [ "${elapsed}" -lt "${interval_seconds}" ]; then
-  log "skip Incus restart; elapsed=${elapsed}s interval=${interval_seconds}s"
+  log "跳过 Incus 重启；距离上次重启 ${elapsed}s，周期 ${interval_seconds}s"
   exit 0
 fi
 
@@ -598,26 +634,26 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 if [ -n "${restart_unit}" ]; then
-  log "restart ${restart_unit}"
+  log "重启 ${restart_unit}"
   systemctl restart "${restart_unit}"
 elif command -v service >/dev/null 2>&1 && service incus status >/dev/null 2>&1; then
-  log "restart incus via service"
+  log "通过 service 重启 incus"
   service incus restart
 elif command -v service >/dev/null 2>&1 && service lxd status >/dev/null 2>&1; then
-  log "restart lxd via service"
+  log "通过 service 重启 lxd"
   service lxd restart
 else
-  log "no Incus/LXD service found"
+  log "未找到 Incus/LXD 服务"
   exit 1
 fi
 
 if command -v incus >/dev/null 2>&1; then
-  incus admin waitready --timeout 60 >/dev/null 2>&1 || log "incus waitready timed out"
+  incus admin waitready --timeout 60 >/dev/null 2>&1 || log "Incus 就绪等待超时"
 fi
 
 date +%s > "${LAST_RUN_PATH}"
 chmod 0640 "${LAST_RUN_PATH}" 2>/dev/null || true
-log "Incus restart completed"
+log "Incus 重启完成"
 EOF_INCUS_HELPER
 }
 
@@ -632,21 +668,21 @@ configure_incus_restart_cron() {
 
   normalized_mode="$(normalize_restart_mode "${INCUS_RESTART_MODE}")"
   if [ "${normalized_mode}" = "skip" ]; then
-    log "Incus scheduled restart unchanged"
+    log "未修改 Incus 自动重启配置"
     return 0
   fi
   if [ "${normalized_mode}" = "off" ]; then
     rm -f "${INCUS_RESTART_CRON}"
-    log "Incus scheduled restart disabled"
+    log "已关闭 Incus 自动重启"
     return 0
   fi
 
   interval_days="${normalized_mode}"
   if [ -z "${INCUS_RESTART_BEIJING_TIME}" ]; then
     if [ "${ASSUME_YES}" -eq 1 ]; then
-      fail "--beijing-time is required when --incus-restart is ${INCUS_RESTART_MODE}"
+      fail "设置 Incus 自动重启时必须同时填写 --beijing-time，例如 --beijing-time 04:00"
     fi
-    read -r -p "Beijing time for Incus restart [04:00]: " INCUS_RESTART_BEIJING_TIME
+    read -r -p "请输入 Incus 自动重启的北京时间 [默认 04:00]: " INCUS_RESTART_BEIJING_TIME
     INCUS_RESTART_BEIJING_TIME="${INCUS_RESTART_BEIJING_TIME:-04:00}"
   fi
   validate_hhmm "${INCUS_RESTART_BEIJING_TIME}"
@@ -661,11 +697,11 @@ EOF_CONVERTED
   write_file "${INCUS_RESTART_CRON}" 0644 root:root <<EOF_CRON
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-# Managed by IncusHlii Agent light repair.
-# Beijing time: ${INCUS_RESTART_BEIJING_TIME}
-# Host timezone: ${local_timezone}
-# Host local equivalent when generated: ${local_description}
-# Runs every hour at the matching local minute; the helper only restarts when current Beijing time matches.
+# 由 IncusHlii Agent 轻量修复脚本管理。
+# 北京时间: ${INCUS_RESTART_BEIJING_TIME}
+# 宿主机时区: ${local_timezone}
+# 生成时对应的宿主机本地时间: ${local_description}
+# cron 每小时在对应分钟唤醒一次；helper 仅在当前北京时间等于配置时间时执行重启。
 ${minute} * * * * root INCUSHLII_INCUS_RESTART_INTERVAL_DAYS=${interval_days} INCUSHLII_INCUS_RESTART_BEIJING_TIME=${INCUS_RESTART_BEIJING_TIME} INCUSHLII_AGENT_STATE_DIR=${STATE_DIR} INCUSHLII_AGENT_LOG_DIR=${LOG_DIR} ${INCUS_RESTART_HELPER}
 EOF_CRON
 
@@ -675,7 +711,7 @@ EOF_CRON
     systemctl enable --now crond.service >/dev/null 2>&1 || true
   fi
 
-  log "Incus restart cron installed: every ${interval_days} day(s), Beijing ${INCUS_RESTART_BEIJING_TIME}, host ${local_timezone}, cron minute ${minute}"
+  log "已设置 Incus 自动重启：每 ${interval_days} 天一次，北京时间 ${INCUS_RESTART_BEIJING_TIME}，宿主机时区 ${local_timezone}，cron 分钟 ${minute}"
 }
 
 prompt_incus_restart() {
@@ -685,20 +721,24 @@ prompt_incus_restart() {
   fi
 
   cat <<'EOF_PROMPT'
-Configure scheduled Incus restart?
-  skip  leave current cron unchanged
-  off   disable existing Incus restart cron
-  daily restart once every day
-  3d    restart once every 3 days
-  7d    restart once every 7 days
+是否配置 Incus 自动重启？
+  说明：这是可选项，用于定期重启 Incus/LXD 服务，缓解部分节点长期运行后的 Incus 异常高占用。
+  时间：请按北京时间填写，脚本会读取宿主机时区，并在 cron 中按北京时间判断是否执行。
+  提醒：选择“不修改”时，只更新 Agent 相关配置，不新增、修改或删除 Incus 自动重启。
+
+  不修改  不修改当前 Incus 自动重启配置
+  关闭    关闭已有的 Incus 自动重启
+  每天    每天重启一次
+  3天     每 3 天重启一次
+  7天     每 7 天重启一次
 EOF_PROMPT
-  read -r -p "Choose [skip/daily/3d/7d/off, default skip]: " INCUS_RESTART_MODE
-  INCUS_RESTART_MODE="${INCUS_RESTART_MODE:-skip}"
+  read -r -p "请选择 [不修改/每天/3天/7天/关闭，默认 不修改]: " INCUS_RESTART_MODE
+  INCUS_RESTART_MODE="${INCUS_RESTART_MODE:-不修改}"
 }
 
 repair_agent() {
-  [ -f "${CONFIG_FILE}" ] || log "warning: config file not found: ${CONFIG_FILE}"
-  [ -x "${BIN_PATH}" ] || log "warning: agent binary not found or not executable: ${BIN_PATH}"
+  [ -f "${CONFIG_FILE}" ] || log "警告：未找到 Agent 配置文件：${CONFIG_FILE}"
+  [ -x "${BIN_PATH}" ] || log "警告：未找到可执行 Agent 二进制：${BIN_PATH}"
 
   ensure_dirs
   write_upgrade_helper
@@ -710,16 +750,17 @@ repair_agent() {
   systemctl enable --now "${UPGRADE_SERVICE_NAME}.timer" >/dev/null 2>&1 || true
   systemctl restart "${SERVICE_NAME}.service"
 
-  log "Agent helper, systemd guard drop-ins, and upgrade units repaired"
+  log "已修复 Agent 辅助脚本、systemd 保护配置和升级服务"
 }
 
 main() {
   parse_args "$@"
   require_root
+  print_repair_notice
   prompt_incus_restart
   repair_agent
   configure_incus_restart_cron
-  log "done"
+  log "完成"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
